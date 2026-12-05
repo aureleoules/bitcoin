@@ -1154,4 +1154,131 @@ BOOST_AUTO_TEST_CASE(tx_malformed_serialization)
     BOOST_CHECK_EXCEPTION(bad_flag >> TX_WITH_WITNESS(tx), std::ios_base::failure, HasReason{"Unknown transaction optional data"});
 }
 
+/** Deserializing a CTransaction from raw must give the hashes of re-serializing what was decoded, from any stream. */
+static void CheckHashesFromSerialized(std::span<const std::byte> raw, const TransactionSerParams& params)
+{
+    // A corrupted encoding may decode as a shorter transaction, so some bytes can be left unread.
+    CMutableTransaction mtx;
+    SpanReader reference{raw};
+    bool decodes{true};
+    try {
+        reference >> params(mtx);
+    } catch (const std::ios_base::failure&) {
+        decodes = false;
+    }
+    const size_t left{reference.size()};
+
+    // Each way a transaction is read: directly from a SpanReader, through a ParamsStream as a CTransactionRef (as
+    // blocks are), and from a DataStream, which clears its buffer once it is fully read.
+    const std::vector<std::function<CTransactionRef()>> readers{
+        [&] {
+            SpanReader s{raw};
+            CTransactionRef tx{MakeTransactionRef(CTransaction{deserialize, params, s})};
+            BOOST_CHECK_EQUAL(s.size(), left);
+            return tx;
+        },
+        [&] {
+            CTransactionRef tx;
+            SpanReader s{raw};
+            s >> params(tx);
+            BOOST_CHECK_EQUAL(s.size(), left);
+            return tx;
+        },
+        [&] {
+            CTransactionRef tx;
+            DataStream s{raw};
+            s >> params(tx);
+            BOOST_CHECK_EQUAL(s.size(), left);
+            return tx;
+        },
+    };
+    if (!decodes) {
+        for (const auto& read : readers) BOOST_CHECK_THROW(read(), std::ios_base::failure);
+        return;
+    }
+
+    const Txid txid{Txid::FromUint256((HashWriter{} << TX_NO_WITNESS(mtx)).GetHash())};
+    const Wtxid wtxid{Wtxid::FromUint256((HashWriter{} << TX_WITH_WITNESS(mtx)).GetHash())};
+    const auto check{[&](const CTransactionRef& tx) {
+        BOOST_CHECK_EQUAL(tx->GetHash().ToString(), txid.ToString());
+        BOOST_CHECK_EQUAL(tx->GetWitnessHash().ToString(), wtxid.ToString());
+        BOOST_CHECK_EQUAL(tx->HasWitness(), mtx.HasWitness());
+    }};
+    for (const auto& read : readers) check(read());
+
+    // A byte after the transaction is not part of it.
+    CTransactionRef tx;
+    DataStream s{raw};
+    s << uint8_t{0xff};
+    s >> params(tx);
+    BOOST_CHECK_EQUAL(s.size(), left + 1);
+    check(tx);
+}
+
+static CMutableTransaction RandomTransactionWithWitnesses(FastRandomContext& rng)
+{
+    // Sizes up to 300 cross the 253-byte boundary where a CompactSize grows from 1 to 3 bytes.
+    const auto random_bytes{[&] { return rng.randbytes(rng.randrange(301)); }};
+    CMutableTransaction mtx;
+    mtx.version = rng.rand32();
+    mtx.nLockTime = rng.rand32();
+    mtx.vin.resize(rng.randrange(4));
+    for (auto& in : mtx.vin) {
+        in.prevout = COutPoint{Txid::FromUint256(rng.rand256()), rng.rand32()};
+        const auto script_sig{random_bytes()};
+        in.scriptSig = CScript(script_sig.begin(), script_sig.end());
+        in.nSequence = rng.rand32();
+        if (rng.randbool()) {
+            std::vector<std::vector<unsigned char>> stack(rng.randrange(4));
+            for (auto& item : stack) item = random_bytes();
+            in.scriptWitness = CScriptWitness{stack};
+        }
+    }
+    mtx.vout.resize(rng.randrange(4));
+    for (auto& out : mtx.vout) {
+        out.nValue = rng.randrange(MAX_MONEY);
+        const auto script_pub_key{random_bytes()};
+        out.scriptPubKey = CScript(script_pub_key.begin(), script_pub_key.end());
+    }
+    return mtx;
+}
+
+BOOST_AUTO_TEST_CASE(tx_hashes_from_serialized)
+{
+    std::vector<std::vector<std::byte>> encodings;
+
+    for (const auto& json : {json_tests::tx_valid, json_tests::tx_invalid}) {
+        const UniValue tests{read_json(json)};
+        for (unsigned int idx = 0; idx < tests.size(); ++idx) {
+            const UniValue& test{tests[idx]};
+            if (test.size() >= 2 && test[0].isArray() && test[1].isStr()) {
+                encodings.push_back(ParseHex<std::byte>(test[1].get_str()));
+            }
+        }
+    }
+
+    // An empty transaction, whose 0x00 input count is read as the dummy and its 0x00 output count as the flags.
+    encodings.push_back(*TryParseHex<std::byte>("02000000" "00" "00" "00000000"));
+
+    for (int i{0}; i < 500; ++i) {
+        const CMutableTransaction mtx{RandomTransactionWithWitnesses(m_rng)};
+        for (const auto& params : {TX_WITH_WITNESS, TX_NO_WITNESS}) {
+            DataStream ser;
+            ser << params(mtx);
+            const std::vector<std::byte> raw{ser.begin(), ser.end()};
+            encodings.push_back(raw);
+            // Truncated and corrupted copies, which may fail to decode or decode as something else.
+            encodings.emplace_back(raw.begin(), raw.begin() + m_rng.randrange(raw.size()));
+            std::vector<std::byte> corrupted{raw};
+            corrupted[m_rng.randrange(corrupted.size())] = std::byte(m_rng.randbits(8));
+            encodings.push_back(std::move(corrupted));
+        }
+    }
+
+    for (const auto& raw : encodings) {
+        CheckHashesFromSerialized(raw, TX_WITH_WITNESS);
+        CheckHashesFromSerialized(raw, TX_NO_WITNESS);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -53,6 +53,13 @@ FUZZ_TARGET(transaction, .init = initialize_transaction)
         return;
     }
 
+    // The hashes computed from the serialized bytes while deserializing match those of the re-serialized transaction.
+    {
+        const CTransaction reserialized{mutable_tx};
+        assert(tx.GetHash() == reserialized.GetHash());
+        assert(tx.GetWitnessHash() == reserialized.GetWitnessHash());
+    }
+
     {
         TxValidationState state_with_dupe_check;
         const bool res{CheckTransaction(tx, state_with_dupe_check)};

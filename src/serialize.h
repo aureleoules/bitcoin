@@ -1102,6 +1102,27 @@ uint64_t GetSerializeSize(const T& t)
 template<typename T>
 concept ContainsStream = requires(T t) { t.GetStream(); };
 
+//! Get the innermost stream of a stream wrapper such as ParamsStream, or the stream itself.
+template <typename Stream>
+const auto& GetBaseStream(const Stream& s LIFETIMEBOUND)
+{
+    if constexpr (ContainsStream<Stream>) {
+        return s.GetStream();
+    } else {
+        return s;
+    }
+}
+
+/**
+ * A stream whose size() unread bytes are contiguous in memory starting at data(), and stay there unchanged until
+ * they are read: reading only moves data() forward by the number of bytes read.
+ */
+template <typename T>
+concept ContiguousReadStream = requires(const T& t) {
+    { t.data() } -> std::convertible_to<const std::byte*>;
+    { t.size() } -> std::convertible_to<size_t>;
+};
+
 /** Wrapper that overrides the GetParams() function of a stream. */
 template <typename SubStream, typename Params>
 class ParamsStream

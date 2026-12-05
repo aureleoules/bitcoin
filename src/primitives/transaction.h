@@ -20,6 +20,8 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
+#include <span>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -198,8 +200,17 @@ inline constexpr TransactionSerParams TX_NO_WITNESS{.allow_witness = false};
  *   - CScriptWitness scriptWitness; (deserialized into CTxIn)
  * - uint32_t nLockTime
  */
-template<typename Stream, typename TxType>
-void UnserializeTransaction(TxType& tx, Stream& s, const TransactionSerParams& params)
+
+/** Hooks UnserializeTransaction calls at fixed points of the encoding. The default does nothing. */
+struct NoTxUnserializeHooks {
+    //! Called once the outputs are read, right before the first witness stack, if the encoding has witnesses.
+    void WitnessStart() {}
+    //! Called right before nLockTime, the last 4 bytes of the encoding, is read.
+    void BeforeLockTime() {}
+};
+
+template<typename Stream, typename TxType, typename Hooks = NoTxUnserializeHooks>
+void UnserializeTransaction(TxType& tx, Stream& s, const TransactionSerParams& params, Hooks&& hooks = {})
 {
     const bool fAllowWitness = params.allow_witness;
 
@@ -223,6 +234,7 @@ void UnserializeTransaction(TxType& tx, Stream& s, const TransactionSerParams& p
     if ((flags & 1) && fAllowWitness) {
         /* The witness flag is present, and we support witnesses. */
         flags ^= 1;
+        hooks.WitnessStart();
         for (size_t i = 0; i < tx.vin.size(); i++) {
             s >> tx.vin[i].scriptWitness;
         }
@@ -235,6 +247,7 @@ void UnserializeTransaction(TxType& tx, Stream& s, const TransactionSerParams& p
         /* Unknown flag in the serialization */
         throw std::ios_base::failure("Unknown transaction optional data");
     }
+    hooks.BeforeLockTime();
     s >> tx.nLockTime;
 }
 
@@ -279,6 +292,56 @@ struct EqualsOptions {
     bool include_witness_data{true};
 };
 
+struct TxHashes {
+    Txid txid;
+    Wtxid wtxid;
+};
+
+/**
+ * Compute the txid and wtxid of a transaction from its exact serialized bytes, without serializing it again.
+ *
+ * @param[in] raw             The complete serialization, nLockTime included.
+ * @param[in] witness_offset  Offset in raw of the first witness stack if raw uses the extended (witness) format,
+ *                            std::nullopt if it uses the basic format.
+ */
+TxHashes ComputeTxHashesFromSerialized(std::span<const std::byte> raw, std::optional<size_t> witness_offset);
+
+/**
+ * UnserializeTransaction hooks that hash the bytes the transaction was decoded from, for a stream whose unread bytes
+ * are contiguous in memory. This gives the same result as hashing the re-serialized transaction because every field of
+ * the encoding has a single valid form (CompactSize must be canonical, and the witness flag only appears when some
+ * witness is non-empty), so the bytes read are exactly the bytes serialization would write.
+ */
+template <ContiguousReadStream Stream>
+class RawTxHasher
+{
+    const Stream& m_stream;
+    const std::byte* const m_begin;
+    const size_t m_initial_size;
+    std::optional<size_t> m_witness_offset;
+    std::optional<TxHashes> m_hashes;
+
+    size_t Consumed() const { return m_initial_size - m_stream.size(); }
+
+public:
+    explicit RawTxHasher(const Stream& stream LIFETIMEBOUND)
+        : m_stream{stream}, m_begin{stream.data()}, m_initial_size{stream.size()} {}
+
+    void WitnessStart() { m_witness_offset = Consumed(); }
+
+    void BeforeLockTime()
+    {
+        // Hash now, while the bytes are certainly still in the stream: some streams discard their buffer once it is
+        // fully read. The next 4 unread bytes are nLockTime. If fewer are left, reading it will throw.
+        constexpr size_t LOCKTIME_SIZE{sizeof(uint32_t)};
+        if (m_stream.size() < LOCKTIME_SIZE) return;
+        m_hashes = ComputeTxHashesFromSerialized({m_begin, Consumed() + LOCKTIME_SIZE}, m_witness_offset);
+    }
+
+    //! The hashes, once the whole transaction has been read.
+    const std::optional<TxHashes>& Hashes() const { return m_hashes; }
+};
+
 
 /** The basic transaction that is broadcasted on the network and contained in
  * blocks.  A transaction can contain multiple inputs and outputs.
@@ -310,6 +373,14 @@ private:
 
     bool ComputeHasWitness() const;
 
+    //! Defined after CMutableTransaction.
+    struct DeserializedTx;
+
+    template <typename Stream>
+    static DeserializedTx Deserialize(const TransactionSerParams& params, Stream& s);
+
+    explicit CTransaction(DeserializedTx&& deserialized);
+
 public:
     CTransaction(std::vector<CTxIn> inputs, std::vector<CTxOut> outputs, uint32_t version = CURRENT_VERSION, uint32_t locktime = 0);
 
@@ -325,9 +396,9 @@ public:
     /** This deserializing constructor is provided instead of an Unserialize method.
      *  Unserialize is not possible, since it would require overwriting const fields. */
     template <typename Stream>
-    CTransaction(deserialize_type, const TransactionSerParams& params, Stream& s) : CTransaction(CMutableTransaction(deserialize, params, s)) {}
+    CTransaction(deserialize_type, const TransactionSerParams& params, Stream& s) : CTransaction(Deserialize(params, s)) {}
     template <typename Stream>
-    CTransaction(deserialize_type, Stream& s) : CTransaction(CMutableTransaction(deserialize, s)) {}
+    CTransaction(deserialize_type, Stream& s) : CTransaction(deserialize, s.template GetParams<TransactionSerParams>(), s) {}
 
     bool IsNull() const {
         return vin.empty() && vout.empty();
@@ -415,6 +486,27 @@ struct CMutableTransaction
         return false;
     }
 };
+
+struct CTransaction::DeserializedTx {
+    CMutableTransaction tx;
+    //! Set when they could be computed from the serialized bytes.
+    std::optional<TxHashes> hashes;
+};
+
+template <typename Stream>
+CTransaction::DeserializedTx CTransaction::Deserialize(const TransactionSerParams& params, Stream& s)
+{
+    DeserializedTx deserialized;
+    const auto& base_stream{GetBaseStream(s)};
+    if constexpr (ContiguousReadStream<std::remove_cvref_t<decltype(base_stream)>>) {
+        RawTxHasher hasher{base_stream};
+        UnserializeTransaction(deserialized.tx, s, params, hasher);
+        deserialized.hashes = hasher.Hashes();
+    } else {
+        UnserializeTransaction(deserialized.tx, s, params);
+    }
+    return deserialized;
+}
 
 typedef std::shared_ptr<const CTransaction> CTransactionRef;
 template <typename Tx> static inline CTransactionRef MakeTransactionRef(Tx&& txIn) { return std::make_shared<const CTransaction>(std::forward<Tx>(txIn)); }

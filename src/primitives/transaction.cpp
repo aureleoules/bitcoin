@@ -15,8 +15,10 @@
 
 #include <algorithm>
 #include <cassert>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 
 std::string COutPoint::ToString() const
 {
@@ -100,6 +102,36 @@ CTransaction::CTransaction(std::vector<CTxIn> inputs, std::vector<CTxOut> output
       hash{ComputeHash()},
       m_witness_hash{ComputeWitnessHash()}
 {
+}
+
+CTransaction::CTransaction(DeserializedTx&& deserialized)
+    : vin(std::move(deserialized.tx.vin)),
+      vout(std::move(deserialized.tx.vout)),
+      version{deserialized.tx.version},
+      nLockTime{deserialized.tx.nLockTime},
+      m_has_witness{ComputeHasWitness()},
+      hash{deserialized.hashes ? deserialized.hashes->txid : ComputeHash()},
+      m_witness_hash{deserialized.hashes ? deserialized.hashes->wtxid : ComputeWitnessHash()}
+{
+}
+
+TxHashes ComputeTxHashesFromSerialized(std::span<const std::byte> raw, std::optional<size_t> witness_offset)
+{
+    if (!witness_offset) {
+        // The basic format is what the txid commits to, and without witnesses the wtxid is the txid.
+        const uint256 hash{Hash(raw)};
+        return {Txid::FromUint256(hash), Wtxid::FromUint256(hash)};
+    }
+    // The extended format is what the wtxid commits to. The txid commits to the same bytes without the 0x00 dummy
+    // and flag byte after the 4-byte version, and without the witness stacks between the outputs and nLockTime.
+    constexpr size_t VERSION_SIZE{4}, DUMMY_AND_FLAG_SIZE{2}, LOCKTIME_SIZE{4};
+    constexpr size_t INPUTS_OFFSET{VERSION_SIZE + DUMMY_AND_FLAG_SIZE};
+    assert(*witness_offset >= INPUTS_OFFSET && *witness_offset + LOCKTIME_SIZE <= raw.size());
+    HashWriter txid_hasher;
+    txid_hasher.write(raw.first(VERSION_SIZE));
+    txid_hasher.write(raw.subspan(INPUTS_OFFSET, *witness_offset - INPUTS_OFFSET));
+    txid_hasher.write(raw.last(LOCKTIME_SIZE));
+    return {Txid::FromUint256(txid_hasher.GetHash()), Wtxid::FromUint256(Hash(raw))};
 }
 
 CTransaction::CTransaction(const CMutableTransaction& tx)
