@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <ios>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -1935,6 +1936,112 @@ BOOST_AUTO_TEST_CASE(script_witness_large_element)
     WriteCompactSize(stream, MAX_SIZE + 1);
     CScriptWitness deser;
     BOOST_CHECK_EXCEPTION(stream >> deser, std::ios_base::failure, HasReason{"ReadCompactSize(): size too large"});
+}
+
+/** A stream that hides whether its bytes are in memory, so that witnesses are deserialized element by element. */
+template <typename Inner>
+class OpaqueReader
+{
+    Inner& m_inner;
+
+public:
+    explicit OpaqueReader(Inner& inner) : m_inner{inner} {}
+    void read(std::span<std::byte> dst) { m_inner.read(dst); }
+    void ignore(size_t n) { m_inner.ignore(n); }
+    template <typename T>
+    OpaqueReader& operator>>(T&& obj)
+    {
+        ::Unserialize(*this, obj);
+        return *this;
+    }
+};
+static_assert(!ContiguousReadStream<OpaqueReader<SpanReader>>);
+static_assert(ContiguousReadStream<SpanReader> && ContiguousReadStream<DataStream>);
+
+/** Deserialize a witness from raw with the given stream type, directly and through OpaqueReader: the result, the
+ *  bytes left and any error must be the same. */
+template <typename Stream>
+static void CheckWitnessDeserializationPaths(std::span<const std::byte> raw)
+{
+    struct Outcome {
+        std::optional<CScriptWitness> witness;
+        size_t left{0};
+        std::string error;
+    };
+    const auto deserialize{[&](bool opaque) {
+        Outcome outcome;
+        Stream stream{raw};
+        CScriptWitness witness{{{0xff}}}; // Not empty, to check that deserializing replaces it.
+        try {
+            if (opaque) {
+                OpaqueReader{stream} >> witness;
+            } else {
+                stream >> witness;
+            }
+            outcome.witness = std::move(witness);
+        } catch (const std::ios_base::failure& e) {
+            outcome.error = e.what();
+        }
+        outcome.left = stream.size();
+        return outcome;
+    }};
+    const Outcome fast{deserialize(false)}, general{deserialize(true)};
+    BOOST_CHECK_EQUAL(fast.error, general.error);
+    BOOST_CHECK_EQUAL(fast.witness.has_value(), general.witness.has_value());
+    if (fast.witness && general.witness) {
+        BOOST_CHECK(*fast.witness == *general.witness);
+        BOOST_CHECK_EQUAL(fast.witness->size(), general.witness->size());
+        BOOST_CHECK_EQUAL(fast.witness->empty(), general.witness->empty());
+        BOOST_CHECK_EQUAL(fast.left, general.left);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(script_witness_deserialization_paths)
+{
+    std::vector<std::vector<std::byte>> encodings;
+    const auto add{[&](const auto& obj) {
+        DataStream ser;
+        ser << obj;
+        encodings.emplace_back(ser.begin(), ser.end());
+    }};
+
+    // Element counts and sizes around CompactSize boundaries.
+    static constexpr size_t LARGE_SIZES[]{0, 252, 253, 65536};
+    for (const size_t count : {0, 1, 2, 3, 252, 253}) {
+        for (int iter{0}; iter < 3; ++iter) {
+            std::vector<std::vector<unsigned char>> stack(count);
+            for (auto& element : stack) {
+                element = m_rng.randbytes(m_rng.randrange(8) == 0 ? LARGE_SIZES[m_rng.randrange(std::size(LARGE_SIZES))] : m_rng.randrange(80));
+            }
+            add(stack);
+        }
+    }
+    add(std::vector<std::vector<unsigned char>>(1)); // A single empty element: 0x01 0x00.
+
+    // Invalid encodings: non-canonical CompactSizes, for the count and for an element's size, and sizes over MAX_SIZE.
+    for (const char* hex : {"fd0100", "01fd0100aa", "fe00000001", "01fe00000002aabb", "fe01000002"}) {
+        encodings.push_back(*TryParseHex<std::byte>(hex));
+    }
+
+    // Each prefix of the shorter encodings, each encoding with a corrupted byte, and each followed by more data.
+    const size_t num_base{encodings.size()};
+    for (size_t i{0}; i < num_base; ++i) {
+        const std::vector<std::byte> raw{encodings[i]};
+        if (raw.size() < 300) {
+            for (size_t len{0}; len < raw.size(); ++len) encodings.emplace_back(raw.begin(), raw.begin() + len);
+        }
+        auto corrupted{raw};
+        corrupted[m_rng.randrange(corrupted.size())] = std::byte(m_rng.randbits(8));
+        encodings.push_back(std::move(corrupted));
+        auto extended{raw};
+        extended.push_back(std::byte{0xaa});
+        encodings.push_back(std::move(extended));
+    }
+
+    for (const auto& raw : encodings) {
+        CheckWitnessDeserializationPaths<SpanReader>(raw);
+        CheckWitnessDeserializationPaths<DataStream>(raw);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

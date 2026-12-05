@@ -22,6 +22,7 @@
 #include <ios>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <stdexcept>
@@ -622,6 +623,11 @@ class CScriptWitness
      *  header. Returns where the serialization goes, which the caller must fill. */
     std::span<std::byte> Allocate(uint64_t size) LIFETIMEBOUND;
 
+    /** The size of the witness stack serialization at the start of bytes, if deserializing a
+     *  std::vector<std::vector<unsigned char>> from them would succeed and read exactly that many bytes.
+     *  std::nullopt if it would fail. */
+    static std::optional<size_t> SerializedSize(std::span<const std::byte> bytes) noexcept;
+
 public:
     /** Forward iterator over the elements of the stack, exposing them as spans. */
     class Iterator
@@ -723,6 +729,23 @@ public:
     void Unserialize(Stream& s)
     {
         try {
+            if constexpr (ContiguousReadStream<std::remove_cvref_t<decltype(GetBaseStream(s))>>) {
+                // The serialization is stored as it is read, as a stack has only one serialization. When the
+                // unread bytes are in memory, find how long it is and copy it in one go, instead of building the
+                // stack's elements as vectors and serializing them again.
+                const auto& base_stream{GetBaseStream(s)};
+                if (const auto size{SerializedSize({base_stream.data(), base_stream.size()})}) {
+                    if (*size == 1) {
+                        // A single 0x00 byte, the element count of an empty stack.
+                        m_data.reset();
+                        s.ignore(1);
+                    } else {
+                        s.read(Allocate(*size));
+                    }
+                    return;
+                }
+                // Deserializing will fail. Let the general path below throw what it normally would.
+            }
             std::vector<std::vector<unsigned char>> stack;
             s >> stack;
             *this = CScriptWitness{stack};

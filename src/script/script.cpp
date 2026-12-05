@@ -17,8 +17,10 @@
 
 #include <cassert>
 #include <compare>
+#include <ios>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -314,6 +316,22 @@ std::span<std::byte> CScriptWitness::Allocate(uint64_t size)
     m_data = std::make_unique_for_overwrite<std::byte[]>(HEADER_SIZE + size);
     WriteLE32(m_data.get(), size);
     return {m_data.get() + HEADER_SIZE, static_cast<size_t>(size)};
+}
+
+std::optional<size_t> CScriptWitness::SerializedSize(std::span<const std::byte> bytes) noexcept
+{
+    // Same checks as deserializing std::vector<std::vector<unsigned char>>: the element count and each element's
+    // size are canonical CompactSizes of at most MAX_SIZE, and every element's bytes are present.
+    try {
+        SpanReader reader{bytes};
+        const uint64_t count{ReadCompactSize(reader)};
+        for (uint64_t i{0}; i < count; ++i) {
+            reader.ignore(ReadCompactSize(reader));
+        }
+        return bytes.size() - reader.size();
+    } catch (const std::ios_base::failure&) {
+        return std::nullopt;
+    }
 }
 
 CScriptWitness::CScriptWitness(const CScriptWitness& other)
