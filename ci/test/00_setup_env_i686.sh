@@ -14,6 +14,9 @@ export CI_CONTAINER_CAP="--security-opt seccomp=unconfined"
 export PACKAGES="g++-i686-linux-gnu binutils-i686-linux-gnu libstdc++6:i386 libatomic1:i386 python3-pip"
 export PIP_PACKAGES="--break-system-packages pycapnp"
 export DEP_OPTS="DEBUG=1"
+# One Debug build (GCC -g3 debug info) takes about 1.5 GB of ccache, so allow
+# room for a few builds.
+export CCACHE_MAXSIZE=6G
 export CI_LIMIT_STACK_SIZE=1
 printf -v BITCOIN_CONFIG "%q " \
  --preset=dev-mode \
