@@ -3,6 +3,7 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or https://opensource.org/license/mit/.
 
+import argparse
 import subprocess
 import sys
 import shlex
@@ -18,7 +19,11 @@ def run(cmd, **kwargs):
 
 
 def main():
-    print("Running tests on commit ...")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--build-only", action="store_true", help="Build without running tests, e.g. to fill the ccache.")
+    args = parser.parse_args()
+
+    print("Building commit ..." if args.build_only else "Running tests on commit ...")
     run(["git", "log", "-1"])
 
     num_procs = int(run(["nproc"], stdout=subprocess.PIPE).stdout)
@@ -47,6 +52,9 @@ def main():
     if run(["cmake", "--build", build_dir, "-j", str(num_procs)], check=False).returncode != 0:
         print("Build failure. Verbose build follows.")
         run(["cmake", "--build", build_dir, "-j1", "--verbose"])
+
+    if args.build_only:
+        return
 
     run([
         "ctest",

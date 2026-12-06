@@ -32,10 +32,15 @@ jobs:
     runs-on: ${{ github.repository == 'bitcoin/bitcoin' && 'warp-ubuntu-2604-x64-8x' || 'ubuntu-26.04' }}
     env:
       TEST_RUNNER_PORT_MIN: "14000"  # Use a larger port range to avoid colliding with other CI services.
-    if: github.event_name == 'pull_request' && github.event.pull_request.commits != 1
+    # On pushes to the default branch, only build the head commit to fill the
+    # ccache that pull requests restore.
+    if: |
+      (github.event_name == 'pull_request' && github.event.pull_request.commits != 1) ||
+      (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && vars.SKIP_BRANCH_PUSH != 'true')
     timeout-minutes: 360  # Use maximum time, see https://docs.github.com/en/actions/writing-workflows/workflow-syntax-for-github-actions#jobsjob_idtimeout-minutes.
     steps:
       - name: Determine fetch depth
+        if: github.event_name == 'pull_request'
         run: echo "FETCH_DEPTH=$((${{ github.event.pull_request.commits }} + 2))" >> "$GITHUB_ENV"
       - &ANNOTATION_PR_NUMBER
         name: Annotate with pull request number
@@ -50,8 +55,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: ${{ env.FETCH_DEPTH }}
+          fetch-depth: ${{ env.FETCH_DEPTH || 1 }}
       - name: Determine commit range
+        if: github.event_name == 'pull_request'
         run: |
           # Checkout HEAD~ and find the test base commit.
           # Checkout HEAD~ because it would be wasteful to rerun
@@ -90,7 +96,8 @@ jobs:
             EXCLUDE_MERGE_BASE_ANCESTORS=^${MERGE_BASE}^@
           fi
           echo "TEST_BASE=$(git rev-list -n${{ github.event.pull_request.commits }} --reverse HEAD $EXCLUDE_MERGE_BASE_ANCESTORS | head -1)" >> "$GITHUB_ENV"
-      - run: |
+      - if: github.event_name == 'pull_request'
+        run: |
           git fetch origin "${GITHUB_BASE_REF}"
           git config user.email "ci@example.com"
           git config user.name "CI"
@@ -98,10 +105,33 @@ jobs:
           sudo apt-get update --error-on=any
           sudo apt-get install clang mold ccache build-essential cmake ninja-build pkgconf python3-zmq libboost-dev libsqlite3-dev systemtap-sdt-dev libzmq3-dev qt6-base-dev qt6-tools-dev qt6-l10n-tools libqrencode-dev capnproto libcapnp-dev -y
           sudo pip3 install --break-system-packages pycapnp
+      - name: Set Ccache directory
+        run: echo "CCACHE_DIR=${{ runner.temp }}/ccache_dir" >> "$GITHUB_ENV"
+      - name: Restore Ccache cache
+        id: ccache-cache
+        uses: ./.github/actions/cache/restore/internal
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: test-each-commit-ccache-${{ github.run_id }}
+          restore-keys: test-each-commit-ccache-
+          provider: ${{ github.repository == 'bitcoin/bitcoin' && 'warp' || 'gha' }}
       - name: Compile and run tests
+        if: github.event_name == 'pull_request'
         run: |
           # Run tests on commits after the last merge commit and before the PR head commit
           git rebase --exec "git merge --no-commit origin/${GITHUB_BASE_REF} && python3 ./.github/ci-test-each-commit-exec.py && git reset --hard" ${{ env.TEST_BASE }}
+      - name: Compile
+        if: github.event_name == 'push'
+        run: python3 ./.github/ci-test-each-commit-exec.py --build-only
+      - name: Ccache statistics
+        run: ccache --show-stats --verbose
+      - name: Save Ccache cache
+        if: github.event_name == 'push'
+        uses: ./.github/actions/cache/save/internal
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache-cache.outputs.cache-primary-key }}
+          provider: ${{ github.repository == 'bitcoin/bitcoin' && 'warp' || 'gha' }}
 
   macos-native-arm64:
     name: ${{ matrix.job-name }}
