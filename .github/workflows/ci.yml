@@ -216,6 +216,30 @@ jobs:
 
       - *CHECKOUT
 
+      - name: Install ccache
+        # Before importing the Visual Studio environment, which keeps the PATH
+        # set here.
+        env:
+          CCACHE_VERSION: '4.14.4'
+          CCACHE_SHA256: 'e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e'
+        run: |
+          set -o errexit -o pipefail -o xtrace -o nounset
+
+          cd "$RUNNER_TEMP"
+          archive="ccache-${CCACHE_VERSION}-windows-x86_64.zip"
+          curl --location --fail --retry 3 --output "$archive" "https://github.com/ccache/ccache/releases/download/v${CCACHE_VERSION}/${archive}"
+          echo "${CCACHE_SHA256}  ${archive}" | sha256sum --check
+          mkdir ccache && cd ccache
+          cmake -E tar xf "../${archive}"
+          cygpath --windows "$(dirname "$(realpath "$(find . -name ccache.exe)")")" >> "$GITHUB_PATH"
+
+          echo "CCACHE_DIR=${RUNNER_TEMP}\\ccache_dir" >> "$GITHUB_ENV"
+          # A Release build has no debug info, so its cache entries are small.
+          echo "CCACHE_MAXSIZE=1G" >> "$GITHUB_ENV"
+          # Hash the headers that /showIncludes reports instead of running the
+          # preprocessor, which makes cache misses cheaper.
+          echo "CCACHE_DEPEND=1" >> "$GITHUB_ENV"
+
       - &IMPORT_VS_ENV
         name: Import Visual Studio env vars
         run: py -3 .github/ci-windows.py "standard" github_import_vs_env
@@ -269,9 +293,24 @@ jobs:
             !~/AppData/Local/vcpkg/downloads/tools
           key: ${{ steps.vcpkg-downloads-cache.outputs.cache-primary-key }}
 
+      - name: Restore Ccache cache
+        id: ccache-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ github.job }}-${{ matrix.job-type }}-ccache-${{ github.run_id }}
+          restore-keys: ${{ github.job }}-${{ matrix.job-type }}-ccache-
+
       - name: Build
         run: |
           py -3 .github/ci-windows.py ${{ matrix.job-type }} build
+
+      - name: Save Ccache cache
+        uses: actions/cache/save@v5
+        if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch && steps.ccache-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache-cache.outputs.cache-primary-key }}
 
       - name: Check executable manifests
         run: |
